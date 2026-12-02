@@ -1,0 +1,509 @@
+name: Build APK Native
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Generate Project Files
+        run: |
+          mkdir -p app/src/main/java/com/lean/kb
+          mkdir -p app/src/main/res/values
+          mkdir -p app/src/main/res/xml
+          mkdir -p app/src/main/cpp
+
+          # Baixa a biblioteca de fontes C++ (Minúscula)
+          curl -sL https://raw.githubusercontent.com/nothings/stb/master/stb_easy_font.h -o app/src/main/cpp/stb_easy_font.h
+
+          cat << 'EOF' > settings.gradle
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "LeanKeyboard"
+          include ':app'
+          EOF
+
+          cat << 'EOF' > build.gradle
+          plugins {
+              id 'com.android.application' version '8.2.2' apply false
+          }
+          EOF
+
+          cat << 'EOF' > gradle.properties
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          EOF
+
+          cat << 'EOF' > app/build.gradle
+          plugins {
+              id 'com.android.application'
+          }
+          android {
+              namespace 'com.lean.kb'
+              compileSdk 34
+              ndkVersion "25.1.8937393"
+
+              defaultConfig {
+                  applicationId "com.lean.kb"
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+
+                  externalNativeBuild {
+                      cmake {
+                          cppFlags "-std=c++17 -O3 -ffast-math"
+                      }
+                  }
+              }
+
+              buildTypes {
+                  release {
+                      minifyEnabled true
+                      shrinkResources true
+                      proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+                  }
+              }
+
+              externalNativeBuild {
+                  cmake {
+                      path "src/main/cpp/CMakeLists.txt"
+                      version "3.22.1"
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          dependencies { }
+          EOF
+
+          cat << 'EOF' > app/proguard-rules.pro
+          -keepclasseswithmembernames class * { native <methods>; }
+          EOF
+
+          cat << 'EOF' > app/src/main/cpp/CMakeLists.txt
+          cmake_minimum_required(VERSION 3.22.1)
+          project("kb")
+          add_library(native-lib SHARED native-lib.cpp)
+          find_library(log-lib log)
+          find_library(EGL-lib EGL)
+          find_library(GLES-lib GLESv2)
+          target_link_libraries(native-lib ${log-lib} ${EGL-lib} ${GLES-lib} android)
+          EOF
+
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:allowBackup="false"
+                  android:hardwareAccelerated="true"
+                  android:largeHeap="false"
+                  android:label="@string/app_name"
+                  android:supportsRtl="true">
+                  <service
+                      android:name=".ImeService"
+                      android:exported="true"
+                      android:label="@string/app_name"
+                      android:permission="android.permission.BIND_INPUT_METHOD">
+                      <intent-filter>
+                          <action android:name="android.view.InputMethod" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.view.im"
+                          android:resource="@xml/method" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > app/src/main/res/values/strings.xml
+          <resources>
+              <string name="app_name">Tecldo Nativo</string>
+              <string name="subtype_en">English</string>
+          </resources>
+          EOF
+
+          cat << 'EOF' > app/src/main/res/xml/method.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <input-method xmlns:android="http://schemas.android.com/apk/res/android">
+              <subtype
+                  android:label="@string/subtype_en"
+                  android:imeSubtypeLocale="en_US"
+                  android:imeSubtypeMode="keyboard" />
+          </input-method>
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/lean/kb/ImeService.java
+          package com.lean.kb;
+
+          import android.inputmethodservice.InputMethodService;
+          import android.view.KeyEvent;
+          import android.view.View;
+          import android.view.inputmethod.EditorInfo;
+
+          public class ImeService extends InputMethodService {
+              static { System.loadLibrary("native-lib"); }
+              private KeyboardView kb;
+
+              @Override
+              public View onCreateInputView() {
+                  kb = new KeyboardView(this, this);
+                  return kb;
+              }
+
+              @Override
+              public void onStartInputView(EditorInfo info, boolean restarting) {
+                  super.onStartInputView(info, restarting);
+              }
+
+              public void typeChar(char c) {
+                  if (getCurrentInputConnection() != null) {
+                      getCurrentInputConnection().commitText(String.valueOf(c), 1);
+                  }
+              }
+
+              public void typeDelete() {
+                  if (getCurrentInputConnection() != null) {
+                      getCurrentInputConnection().deleteSurroundingText(1, 0);
+                  }
+              }
+
+              public void typeEnter() {
+                  if (getCurrentInputConnection() != null) {
+                      getCurrentInputConnection().sendKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER));
+                      getCurrentInputConnection().sendKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER));
+                  }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/lean/kb/KeyboardView.java
+          package com.lean.kb;
+
+          import android.content.Context;
+          import android.view.MotionEvent;
+          import android.view.SurfaceHolder;
+          import android.view.SurfaceView;
+
+          public class KeyboardView extends SurfaceView implements SurfaceHolder.Callback, Runnable {
+              private ImeService service;
+              private Thread renderThread;
+              private boolean running = false;
+              private long nativePtr = 0;
+
+              public KeyboardView(Context context, ImeService service) {
+                  super(context);
+                  this.service = service;
+                  getHolder().addCallback(this);
+                  setFocusable(true);
+                  setFocusableInTouchMode(true);
+              }
+
+              @Override
+              public void surfaceCreated(SurfaceHolder holder) {
+                  nativePtr = nativeInit(holder.getSurface(), service);
+                  running = true;
+                  renderThread = new Thread(this);
+                  renderThread.start();
+              }
+
+              @Override
+              public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+                  nativeResize(nativePtr, width, height);
+              }
+
+              @Override
+              public void surfaceDestroyed(SurfaceHolder holder) {
+                  running = false;
+                  try { renderThread.join(); } catch (InterruptedException ignored) {}
+                  nativeDestroy(nativePtr);
+                  nativePtr = 0;
+              }
+
+              @Override
+              public void run() {
+                  while (running) {
+                      nativeRender(nativePtr);
+                      try { Thread.sleep(16); } catch (InterruptedException ignored) {}
+                  }
+              }
+
+              @Override
+              public boolean onTouchEvent(MotionEvent event) {
+                  if (nativePtr != 0) {
+                      nativeTouch(nativePtr, event.getX(), event.getY(), event.getActionMasked());
+                  }
+                  return true;
+              }
+
+              private native long nativeInit(android.view.Surface surface, ImeService service);
+              private native void nativeResize(long ptr, int w, int h);
+              private native void nativeRender(long ptr);
+              private native void nativeTouch(long ptr, float x, float y, int action);
+              private native void nativeDestroy(long ptr);
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/cpp/native-lib.cpp
+          #include <jni.h>
+          #include <android/native_window_jni.h>
+          #include <EGL/egl.h>
+          #include <GLES2/gl2.h>
+          #include <string.h>
+          #include <math.h>
+          #define STB_EASY_FONT_IMPLEMENTATION
+          #include "stb_easy_font.h"
+
+          struct Engine {
+              ANativeWindow* window;
+              EGLDisplay display;
+              EGLSurface surface;
+              EGLContext context;
+              int width, height;
+              int pressedIdx;
+              bool shifted;
+              jobject serviceObj;
+              jmethodID midTypeChar, midDelete, midEnter;
+          };
+
+          Engine* gEngine = nullptr;
+          const char* keys[4][10] = {
+              {"q","w","e","r","t","y","u","i","o","p"},
+              {"a","s","d","f","g","h","j","k","l",""},
+              {"⇧","z","x","c","v","b","n","m","⌫",""},
+              {"?123",",", " ", ".", "⏎","","","","",""}
+          };
+          const char* keysUpper[4][10] = {
+              {"Q","W","E","R","T","Y","U","I","O","P"},
+              {"A","S","D","F","G","H","J","K","L",""},
+              {"⇪","Z","X","C","V","B","N","M","⌫",""},
+              {"?123",",", " ", ".", "⏎","","","","",""}
+          };
+          const char* nums[4][10] = {
+              {"1","2","3","4","5","6","7","8","9","0"},
+              {"@","#","$","%","&","*","-","+","=",""},
+              {"(",")","/",":",";","\"","'","⌫","",""},
+              {"ABC",",", " ", ".", "⏎","","","","",""}
+          };
+
+          GLuint simpleShader;
+          GLint posAttrib, colAttrib;
+
+          const char* vShaderSrc = 
+              "attribute vec4 vPosition;\n"
+              "attribute vec4 vColor;\n"
+              "varying vec4 color;\n"
+              "uniform vec2 uResolution;\n"
+              "void main() {\n"
+              "  vec2 zeroToOne = vPosition.xy / uResolution;\n"
+              "  vec2 zeroToTwo = zeroToOne * 2.0;\n"
+              "  vec2 clipSpace = zeroToTwo - 1.0;\n"
+              "  gl_Position = vec4(clipSpace * vec2(1, -1), 0.0, 1.0);\n"
+              "  color = vColor;\n"
+              "}\n";
+
+          const char* fShaderSrc =
+              "precision mediump float;\n"
+              "varying vec4 color;\n"
+              "void main() { gl_FragColor = color; }\n";
+
+          GLuint compileShader(GLenum type, const char* src) {
+              GLuint shader = glCreateShader(type);
+              glShaderSource(shader, 1, &src, nullptr);
+              glCompileShader(shader);
+              return shader;
+          }
+
+          void drawRect(float x, float y, float w, float h, float r, float g, float b) {
+              float v[] = {
+                  x, y, 0, r, g, b, 1,
+                  x+w, y, 0, r, g, b, 1,
+                  x, y+h, 0, r, g, b, 1,
+                  x+w, y, 0, r, g, b, 1,
+                  x+w, y+h, 0, r, g, b, 1,
+                  x, y+h, 0, r, g, b, 1
+              };
+              glVertexAttribPointer(posAttrib, 3, GL_FLOAT, GL_FALSE, 7*sizeof(float), v);
+              glVertexAttribPointer(colAttrib, 4, GL_FLOAT, GL_FALSE, 7*sizeof(float), v+3);
+              glDrawArrays(GL_TRIANGLES, 0, 6);
+          }
+
+          void drawText(const char* text, float x, float y) {
+              static char buffer[99999];
+              int num_quads = stb_easy_font_print(x, y, (char*)text, NULL, buffer, sizeof(buffer));
+              float v[99999];
+              for (int i = 0; i < num_quads; i++) {
+                  for (int j = 0; j < 20; j++) {
+                      v[i*20 + j] = ((float*)buffer)[i*16 + (j/4)*4 + (j%4)];
+                      if (j % 4 == 3) v[i*20 + j] = 1.0f; // White color
+                  }
+              }
+              glVertexAttribPointer(posAttrib, 3, GL_FLOAT, GL_FALSE, 4*sizeof(float), v);
+              glVertexAttribPointer(colAttrib, 1, GL_FLOAT, GL_FALSE, 4*sizeof(float), v+3);
+              glDrawArrays(GL_TRIANGLES, 0, num_quads * 6);
+          }
+
+          extern "C" JNIEXPORT jlong JNICALL Java_com_lean_kb_KeyboardView_nativeInit
+          (JNIEnv* env, jobject, jobject surface, jobject service) {
+              Engine* e = new Engine();
+              e->window = ANativeWindow_fromSurface(env, surface);
+              e->display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+              eglInitialize(e->display, 0, 0);
+              EGLConfig config;
+              EGLint numConfigs;
+              EGLint attribs[] = { EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_BLUE_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_RED_SIZE, 8, EGL_NONE };
+              eglChooseConfig(e->display, attribs, &config, 1, &numConfigs);
+              EGLint contextAttribs[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
+              e->context = eglCreateContext(e->display, config, EGL_NO_CONTEXT, contextAttribs);
+              e->surface = eglCreateWindowSurface(e->display, config, e->window, nullptr);
+              eglMakeCurrent(e->display, e->surface, e->surface, e->context);
+
+              simpleShader = glCreateProgram();
+              glAttachShader(simpleShader, compileShader(GL_VERTEX_SHADER, vShaderSrc));
+              glAttachShader(simpleShader, compileShader(GL_FRAGMENT_SHADER, fShaderSrc));
+              glLinkProgram(simpleShader);
+              glUseProgram(simpleShader);
+
+              posAttrib = glGetAttribLocation(simpleShader, "vPosition");
+              colAttrib = glGetAttribLocation(simpleShader, "vColor");
+              glEnableVertexAttribArray(posAttrib);
+              glEnableVertexAttribArray(colAttrib);
+
+              e->serviceObj = env->NewGlobalRef(service);
+              jclass clazz = env->GetObjectClass(service);
+              e->midTypeChar = env->GetMethodID(clazz, "typeChar", "(C)V");
+              e->midDelete = env->GetMethodID(clazz, "typeDelete", "()V");
+              e->midEnter = env->GetMethodID(clazz, "typeEnter", "()V");
+              e->pressedIdx = -1;
+              e->shifted = false;
+              gEngine = e;
+              return (jlong)e;
+          }
+
+          extern "C" JNIEXPORT void JNICALL Java_com_lean_kb_KeyboardView_nativeResize
+          (JNIEnv*, jobject, jlong ptr, jint w, jint h) {
+              Engine* e = (Engine*)ptr;
+              e->width = w; e->height = h;
+              glViewport(0, 0, w, h);
+          }
+
+          extern "C" JNIEXPORT void JNICALL Java_com_lean_kb_KeyboardView_nativeRender
+          (JNIEnv*, jobject, jlong ptr) {
+              Engine* e = (Engine*)ptr;
+              if (!e || !e->surface) return;
+              
+              glClearColor(0.1f, 0.1f, 0.1f, 1.0f);
+              glClear(GL_COLOR_BUFFER_BIT);
+              glUniform2f(glGetUniformLocation(simpleShader, "uResolution"), e->width, e->height);
+
+              float keyW = e->width / 10.0f;
+              float keyH = e->height / 4.0f;
+              const char* (*layout)[10] = e->shifted ? keysUpper : keys;
+              if (e->pressedIdx == 30) layout = nums; // ?123 toggle
+              if (e->pressedIdx == 31) layout = keys; // ABC toggle
+
+              for (int r = 0; r < 4; r++) {
+                  for (int c = 0; c < 10; c++) {
+                      const char* txt = layout[r][c];
+                      if (strlen(txt) == 0) continue;
+                      int idx = r * 10 + c;
+                      bool isPressed = (e->pressedIdx == idx);
+                      drawRect(c*keyW + 2, r*keyH + 2, keyW - 4, keyH - 4, isPressed ? 0.3f : 0.2f, isPressed ? 0.3f : 0.2f, isPressed ? 0.3f : 0.2f);
+                      drawText(txt, c*keyW + keyW/2 - (strlen(txt)*4), r*keyH + keyH/2 - 4);
+                  }
+              }
+              eglSwapBuffers(e->display, e->surface);
+          }
+
+          extern "C" JNIEXPORT void JNICALL Java_com_lean_kb_KeyboardView_nativeTouch
+          (JNIEnv* env, jobject, jlong ptr, jfloat x, jfloat y, jint action) {
+              Engine* e = (Engine*)ptr;
+              if (!e) return;
+              float keyW = e->width / 10.0f;
+              float keyH = e->height / 4.0f;
+              int c = (int)(x / keyW);
+              int r = (int)(y / keyH);
+              if (c < 0 || c > 9 || r < 0 || r > 3) { e->pressedIdx = -1; return; }
+              int idx = r * 10 + c;
+
+              if (action == 0) { // ACTION_DOWN
+                  e->pressedIdx = idx;
+              } else if (action == 1) { // ACTION_UP
+                  if (e->pressedIdx == idx) {
+                      const char* (*layout)[10] = e->shifted ? keysUpper : keys;
+                      if (e->pressedIdx == 30) layout = nums;
+                      const char* txt = layout[r][c];
+                      if (strcmp(txt, "⇧") == 0 || strcmp(txt, "⇪") == 0) {
+                          e->shifted = !e->shifted;
+                      } else if (strcmp(txt, "⌫") == 0) {
+                          env->CallVoidMethod(e->serviceObj, e->midDelete);
+                      } else if (strcmp(txt, "⏎") == 0) {
+                          env->CallVoidMethod(e->serviceObj, e->midEnter);
+                      } else if (strlen(txt) == 1) {
+                          env->CallVoidMethod(e->serviceObj, e->midTypeChar, (jchar)txt[0]);
+                          if (e->shifted) e->shifted = false;
+                      } else if (strcmp(txt, "?123") == 0) {
+                          e->pressedIdx = 30;
+                      } else if (strcmp(txt, "ABC") == 0) {
+                          e->pressedIdx = 31;
+                      }
+                  }
+                  e->pressedIdx = -1;
+              }
+          }
+
+          extern "C" JNIEXPORT void JNICALL Java_com_lean_kb_KeyboardView_nativeDestroy
+          (JNIEnv* env, jobject, jlong ptr) {
+              Engine* e = (Engine*)ptr;
+              if (!e) return;
+              env->DeleteGlobalRef(e->serviceObj);
+              eglMakeCurrent(e->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+              eglDestroySurface(e->display, e->surface);
+              eglDestroyContext(e->display, e->context);
+              eglTerminate(e->display);
+              ANativeWindow_release(e->window);
+              delete e;
+          }
+          EOF
+
+      - name: Setup Gradle
+        uses: gradle/gradle-build-action@v3
+
+      - name: Generate wrapper
+        run: gradle wrapper --gradle-version 8.2
+
+      - name: Build release APK
+        run: ./gradlew assembleRelease --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: lean-keyboard-native-apk
+          path: app/build/outputs/apk/release/*.apk
