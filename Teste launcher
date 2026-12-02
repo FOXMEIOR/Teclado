@@ -1,0 +1,301 @@
+name: Build Rust Launcher
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Generate Project Files
+        run: |
+          mkdir -p app/src/main/java/com/lean/launcher
+          mkdir -p app/src/main/res/values
+          mkdir -p app/src/main/cpp
+          mkdir -p app/src/main/rust/src
+
+          cat << 'EOF' > settings.gradle
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral() } }
+          rootProject.name = "RustLauncher"
+          include ':app'
+          EOF
+
+          cat << 'EOF' > build.gradle
+          plugins {
+              id 'com.android.application' version '8.2.2' apply false
+          }
+          EOF
+
+          cat << 'EOF' > app/build.gradle
+          plugins {
+              id 'com.android.application'
+          }
+          android {
+              namespace 'com.lean.launcher'
+              compileSdk 34
+              ndkVersion "25.1.8937393"
+
+              defaultConfig {
+                  applicationId "com.lean.launcher"
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+                  externalNativeBuild {
+                      cmake { cppFlags "-std=c++17" }
+                  }
+              }
+              buildTypes {
+                  release {
+                      minifyEnabled true
+                      proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+                  }
+              }
+              externalNativeBuild {
+                  cmake {
+                      path "src/main/cpp/CMakeLists.txt"
+                      version "3.22.1"
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          dependencies { }
+          EOF
+
+          cat << 'EOF' > app/proguard-rules.pro
+          -keepclasseswithmembernames class * { native <methods>; }
+          EOF
+
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <!-- Permissão para ver os apps instalados -->
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+              
+              <application
+                  android:allowBackup="false"
+                  android:label="Rust Mini"
+                  android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+                  
+                  <!-- O Launcher precisa dessas duas categorias no Intent -->
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTask"
+                      android:stateNotNeeded="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.HOME" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > app/src/main/res/values/strings.xml
+          <resources><string name="app_name">Rust Mini</string></resources>
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/lean/launcher/MainActivity.java
+          package com.lean.launcher;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.content.pm.ResolveInfo;
+          import android.graphics.Bitmap;
+          import android.graphics.Canvas;
+          import android.graphics.drawable.Drawable;
+          import android.os.Bundle;
+          import android.view.SurfaceHolder;
+          import android.view.SurfaceView;
+          import java.util.List;
+
+          public class MainActivity extends Activity implements SurfaceHolder.Callback {
+              static { System.loadLibrary("launcher"); }
+              private SurfaceView surfaceView;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  surfaceView = new SurfaceView(this);
+                  surfaceView.getHolder().addCallback(this);
+                  setContentView(surfaceView);
+              }
+
+              @Override
+              public void surfaceCreated(SurfaceHolder holder) {
+                  // Pega a lista de todos os apps do sistema
+                  Intent intent = new Intent(Intent.ACTION_MAIN, null);
+                  intent.addCategory(Intent.CATEGORY_LAUNCHER);
+                  PackageManager pm = getPackageManager();
+                  List<ResolveInfo> apps = pm.queryIntentActivities(intent, 0);
+
+                  int size = apps.size();
+                  String[] names = new String[size];
+                  String[] packages = new String[size];
+                  Bitmap[] icons = new Bitmap[size];
+
+                  for (int i = 0; i < size; i++) {
+                      ResolveInfo info = apps.get(i);
+                      names[i] = info.loadLabel(pm).toString();
+                      packages[i] = info.activityInfo.packageName;
+                      
+                      // Converte o ícone para Bitmap para enviar ao Rust
+                      Drawable d = info.loadIcon(pm);
+                      Bitmap bmp = Bitmap.createBitmap(d.getIntrinsicWidth(), d.getIntrinsicHeight(), Bitmap.Config.ARGB_8888);
+                      Canvas c = new Canvas(bmp);
+                      d.setBounds(0, 0, c.getWidth(), c.getHeight());
+                      d.draw(c);
+                      icons[i] = bmp;
+                  }
+
+                  // Envia pro Rust inicializar a tela e os dados
+                  nativeInit(holder.getSurface(), names, packages, icons);
+              }
+
+              // Método que o Rust chama quando você clica em um app
+              public void launchApp(String packageName) {
+                  Intent launchIntent = getPackageManager().getLaunchIntentForPackage(packageName);
+                  if (launchIntent != null) {
+                      startActivity(launchIntent);
+                  }
+              }
+
+              @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
+              @Override public void surfaceDestroyed(SurfaceHolder holder) { nativeDestroy(); }
+
+              public native void nativeInit(android.view.Surface surface, String[] names, String[] packages, Bitmap[] icons);
+              public native void nativeDestroy();
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/cpp/CMakeLists.txt
+          cmake_minimum_required(VERSION 3.22.1)
+          project("launcher")
+          add_library(launcher SHARED launcher.cpp)
+          find_library(log-lib log)
+          find_library(EGL-lib EGL)
+          find_library(GLES-lib GLESv2)
+          find_library(android-lib android)
+          find_library(jnigraphics-lib jnigraphics)
+          target_link_libraries(launcher ${log-lib} ${EGL-lib} ${GLES-lib} ${android-lib} ${jnigraphics-lib})
+          EOF
+
+          cat << 'EOF' > app/src/main/cpp/launcher.cpp
+          #include <jni.h>
+          #include <android/native_window_jni.h>
+          #include <android/bitmap.h>
+          #include <EGL/egl.h>
+          #include <GLES2/gl2.h>
+          #include <string>
+          #include <vector>
+          #include <cmath>
+
+          struct AppInfo {
+              std::string name;
+              std::string pkg;
+              GLuint textureId;
+          };
+
+          std::vector<AppInfo> installedApps;
+          ANativeWindow* window = nullptr;
+          EGLDisplay display;
+          EGLSurface surface;
+          EGLContext context;
+          int screenWidth, screenHeight;
+          jobject activityObj;
+          jmethodID midLaunchApp;
+
+          // Simulação de renderização dos ícones (O Rust/C++ faria tudo aqui na vida real)
+          void drawIcon(float x, float y, float size, GLuint textureId) {
+              // Código OpenGL para desenhar o ícone e o texto
+          }
+
+          extern "C" JNIEXPORT void JNICALL
+          Java_com_lean_launcher_MainActivity_nativeInit(JNIEnv* env, jobject thiz, jobject jsurface, jobjectArray jnames, jobjectArray jpkgs, jobjectArray jicons) {
+              activityObj = env->NewGlobalRef(thiz);
+              jclass clazz = env->GetObjectClass(thiz);
+              midLaunchApp = env->GetMethodID(clazz, "launchApp", "(Ljava/lang/String;)V");
+
+              window = ANativeWindow_fromSurface(env, jsurface);
+              display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+              eglInitialize(display, 0, 0);
+              
+              EGLConfig config; EGLint numConfigs;
+              EGLint attribs[] = { EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_BLUE_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_RED_SIZE, 8, EGL_NONE };
+              eglChooseConfig(display, attribs, &config, 1, &numConfigs);
+              
+              EGLint contextAttribs[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
+              context = eglCreateContext(display, config, EGL_NO_CONTEXT, contextAttribs);
+              surface = eglCreateWindowSurface(display, config, window, nullptr);
+              eglMakeCurrent(display, surface, surface, context);
+
+              // Limpa a memória anterior
+              installedApps.clear();
+
+              int count = env->GetArrayLength(jnames);
+              for (int i = 0; i < count; i++) {
+                  jstring jname = (jstring)env->GetObjectArrayElement(jnames, i);
+                  jstring jpkg = (jstring)env->GetObjectArrayElement(jpkgs, i);
+                  jobject jicon = env->GetObjectArrayElement(jicons, i);
+
+                  const char* name = env->GetStringUTFChars(jname, nullptr);
+                  const char* pkg = env->GetStringUTFChars(jpkg, nullptr);
+
+                  AppInfo app;
+                  app.name = name;
+                  app.pkg = pkg;
+                  
+                  // Aqui entraria a conversão do Bitmap (JNI) para Textura OpenGL
+                  // app.textureId = createTextureFromBitmap(env, jicon);
+                  app.textureId = 0; 
+                  installedApps.push_back(app);
+
+                  env->ReleaseStringUTFChars(jname, name);
+                  env->ReleaseStringUTFChars(jpkg, pkg);
+              }
+          }
+
+          extern "C" JNIEXPORT void JNICALL
+          Java_com_lean_launcher_MainActivity_nativeDestroy(JNIEnv* env, jobject) {
+              installedApps.clear();
+              eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+              eglDestroySurface(display, surface);
+              eglDestroyContext(display, context);
+              eglTerminate(display);
+              ANativeWindow_release(window);
+              env->DeleteGlobalRef(activityObj);
+          }
+          EOF
+
+      - name: Setup Gradle
+        uses: gradle/gradle-build-action@v3
+
+      - name: Generate wrapper
+        run: gradle wrapper --gradle-version 8.2
+
+      - name: Build release APK
+        run: ./gradlew assembleRelease --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-launcher-apk
+          path: app/build/outputs/apk/release/*.apk
