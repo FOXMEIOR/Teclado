@@ -1,0 +1,440 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Generate Project Files
+        run: |
+          mkdir -p app/src/main/java/com/lean/kb
+          mkdir -p app/src/main/res/values
+          mkdir -p app/src/main/res/xml
+
+          cat << 'EOF' > settings.gradle
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "LeanKeyboard"
+          include ':app'
+          EOF
+
+          cat << 'EOF' > build.gradle
+          plugins {
+              id 'com.android.application' version '8.2.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.22' apply false
+          }
+          EOF
+
+          cat << 'EOF' > gradle.properties
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          android.nonTransitiveRClass=true
+          EOF
+
+          cat << 'EOF' > app/build.gradle
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+          android {
+              namespace 'com.lean.kb'
+              compileSdk 34
+              defaultConfig {
+                  applicationId "com.lean.kb"
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+              buildTypes {
+                  release {
+                      minifyEnabled true
+                      shrinkResources true
+                      proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies { }
+          EOF
+
+          cat << 'EOF' > app/proguard-rules.pro
+          EOF
+
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:allowBackup="false"
+                  android:label="@string/app_name"
+                  android:supportsRtl="true">
+                  <service
+                      android:name=".ImeService"
+                      android:exported="true"
+                      android:label="@string/app_name"
+                      android:permission="android.permission.BIND_INPUT_METHOD">
+                      <intent-filter>
+                          <action android:name="android.view.InputMethod" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.view.im"
+                          android:resource="@xml/method" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > app/src/main/res/values/strings.xml
+          <resources>
+              <string name="app_name">Lean Keyboard</string>
+              <string name="subtype_en">English</string>
+          </resources>
+          EOF
+
+          cat << 'EOF' > app/src/main/res/xml/method.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <input-method xmlns:android="http://schemas.android.com/apk/res/android">
+              <subtype
+                  android:label="@string/subtype_en"
+                  android:imeSubtypeLocale="en_US"
+                  android:imeSubtypeMode="keyboard" />
+          </input-method>
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/lean/kb/ImeService.kt
+          package com.lean.kb
+
+          import android.inputmethodservice.InputMethodService
+          import android.view.KeyEvent
+          import android.view.View
+          import android.view.inputmethod.EditorInfo
+
+          class ImeService : InputMethodService() {
+              private var kb: KeyboardView? = null
+              private val charCache = Array(128) { i -> i.toChar().toString() }
+
+              override fun onCreateInputView(): View {
+                  val v = KeyboardView(this)
+                  v.onChar = ::onChar
+                  v.onDelete = ::onDelete
+                  v.onEnter = ::onEnter
+                  kb = v
+                  return v
+              }
+
+              override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
+                  super.onStartInputView(info, restarting)
+                  kb?.resetState()
+              }
+
+              private fun onChar(c: Char) {
+                  val ic = currentInputConnection ?: return
+                  val s = if (c.code < 128) charCache[c.code] else c.toString()
+                  ic.commitText(s, 1)
+              }
+
+              private fun onDelete() {
+                  currentInputConnection?.deleteSurroundingText(1, 0)
+              }
+
+              private fun onEnter() {
+                  val ic = currentInputConnection ?: return
+                  ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+                  ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/lean/kb/KeyboardView.kt
+          package com.lean.kb
+
+          import android.annotation.SuppressLint
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Paint
+          import android.graphics.Typeface
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.View.MeasureSpec
+
+          private const val T_CHAR = 0
+          private const val T_SHIFT = 1
+          private const val T_DEL = 2
+          private const val T_ENTER = 3
+          private const val T_SYM = 4
+
+          private class Key(
+              val weight: Float,
+              val type: Int,
+              val label: String,
+              val labelUp: String,
+              val ch: Char
+          ) {
+              var l = 0f; var t = 0f; var r = 0f; var b = 0f
+              var cx = 0f; var cy = 0f
+          }
+
+          class KeyboardView(ctx: Context) : View(ctx) {
+              var onChar: ((Char) -> Unit)? = null
+              var onDelete: (() -> Unit)? = null
+              var onEnter: (() -> Unit)? = null
+
+              private var shifted = false
+              private var symbols = false
+              private var pressed: Key? = null
+              private var repeatFired = false
+
+              private val repeatHandler = Handler(Looper.getMainLooper())
+              private val repeatRunnable = object : Runnable {
+                  override fun run() {
+                      repeatFired = true
+                      onDelete?.invoke()
+                      repeatHandler.postDelayed(this, 55L)
+                  }
+              }
+
+              private val bgPaint = Paint().apply { color = 0xFF1A1A1A.toInt() }
+              private val keyPaint = Paint().apply { color = 0xFF2E2E2E.toInt() }
+              private val keySpecialPaint = Paint().apply { color = 0xFF232323.toInt() }
+              private val keyPressedPaint = Paint().apply { color = 0xFF4A4A4A.toInt() }
+
+              private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = 0xFFFFFFFF.toInt()
+                  textAlign = Paint.Align.CENTER
+                  typeface = Typeface.DEFAULT
+              }
+              private val textSmallPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = 0xFFFFFFFF.toInt()
+                  textAlign = Paint.Align.CENTER
+                  typeface = Typeface.DEFAULT
+              }
+
+              private val marginPx = 3f * resources.displayMetrics.density
+
+              private val letters = buildLetters()
+              private val nums = buildNumbers()
+              private val rowCount = 4
+
+              init { isClickable = true }
+
+              private fun buildLetters(): Array<Array<Key>> {
+                  fun c(ch: Char) = Key(1f, T_CHAR, ch.toString(), ch.uppercaseChar().toString(), ch)
+                  return arrayOf(
+                      arrayOf(c('q'),c('w'),c('e'),c('r'),c('t'),c('y'),c('u'),c('i'),c('o'),c('p')),
+                      arrayOf(c('a'),c('s'),c('d'),c('f'),c('g'),c('h'),c('j'),c('k'),c('l')),
+                      arrayOf(
+                          Key(1.5f, T_SHIFT, "⇧", "⇪", ' '),
+                          c('z'),c('x'),c('c'),c('v'),c('b'),c('n'),c('m'),
+                          Key(1.5f, T_DEL, "⌫", "⌫", ' ')
+                      ),
+                      arrayOf(
+                          Key(1.5f, T_SYM, "?123", "ABC", ' '),
+                          Key(1f, T_CHAR, ",", ",", ','),
+                          Key(5f, T_CHAR, "", "", ' '),
+                          Key(1f, T_CHAR, ".", ".", '.'),
+                          Key(1.5f, T_ENTER, "⏎", "⏎", ' ')
+                      )
+                  )
+              }
+
+              private fun buildNumbers(): Array<Array<Key>> {
+                  fun c(ch: Char) = Key(1f, T_CHAR, ch.toString(), ch.toString(), ch)
+                  return arrayOf(
+                      arrayOf(c('1'),c('2'),c('3'),c('4'),c('5'),c('6'),c('7'),c('8'),c('9'),c('0')),
+                      arrayOf(c('@'),c('#'),c('$'),c('%'),c('&'),c('*'),c('-'),c('+'),c('=')),
+                      arrayOf(
+                          c('('),c(')'),c('/'),c(':'),c(';'),c('"'),c('\''),
+                          Key(1.5f, T_DEL, "⌫", "⌫", ' ')
+                      ),
+                      arrayOf(
+                          Key(1.5f, T_SYM, "ABC", "?123", ' '),
+                          Key(1f, T_CHAR, ",", ",", ','),
+                          Key(5f, T_CHAR, "", "", ' '),
+                          Key(1f, T_CHAR, ".", ".", '.'),
+                          Key(1.5f, T_ENTER, "⏎", "⏎", ' ')
+                      )
+                  )
+              }
+
+              override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                  val w = MeasureSpec.getSize(widthMeasureSpec)
+                  val rowH = 50f * resources.displayMetrics.density
+                  setMeasuredDimension(w, (rowCount * rowH).toInt())
+              }
+
+              override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+                  super.onSizeChanged(w, h, oldw, oldh)
+                  val rowH = h / rowCount.toFloat()
+                  textPaint.textSize = rowH * 0.42f
+                  textSmallPaint.textSize = rowH * 0.26f
+                  val fm = textPaint.fontMetrics
+                  val baseOffset = -(fm.ascent + fm.descent) / 2f
+                  for (layout in arrayOf(letters, nums)) {
+                      layout.forEachIndexed { rowIdx, row ->
+                          var total = 0f
+                          for (k in row) total += k.weight
+                          var x = 0f
+                          for (k in row) {
+                              val kw = w * (k.weight / total)
+                              k.l = x + marginPx
+                              k.t = rowIdx * rowH + marginPx
+                              k.r = x + kw - marginPx
+                              k.b = k.t + rowH - 2 * marginPx
+                              k.cx = (k.l + k.r) / 2f
+                              k.cy = (k.t + k.b) / 2f + baseOffset
+                              x += kw
+                          }
+                      }
+                  }
+              }
+
+              override fun onDraw(c: Canvas) {
+                  c.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
+                  val layout = if (symbols) nums else letters
+                  val pressedRef = pressed
+                  for (row in layout) {
+                      for (k in row) {
+                          val highlight = (k === pressedRef) || (k.type == T_SHIFT && shifted && !symbols)
+                          val bg = when {
+                              highlight -> keyPressedPaint
+                              k.type != T_CHAR -> keySpecialPaint
+                              else -> keyPaint
+                          }
+                          c.drawRect(k.l, k.t, k.r, k.b, bg)
+                          val lbl = labelFor(k)
+                          if (lbl.isNotEmpty()) {
+                              val tp = if (k.type == T_CHAR) textPaint else textSmallPaint
+                              c.drawText(lbl, k.cx, k.cy, tp)
+                          }
+                      }
+                  }
+              }
+
+              private fun labelFor(k: Key): String = when (k.type) {
+                  T_SHIFT -> if (shifted) k.labelUp else k.label
+                  T_SYM   -> if (symbols) k.labelUp else k.label
+                  T_CHAR  -> if (!symbols && shifted) k.labelUp else k.label
+                  else    -> k.label
+              }
+
+              @SuppressLint("ClickableViewAccessibility")
+              override fun onTouchEvent(e: MotionEvent): Boolean {
+                  when (e.actionMasked) {
+                      MotionEvent.ACTION_DOWN -> {
+                          pressed = keyAt(e.x, e.y)
+                          invalidate()
+                          if (pressed?.type == T_DEL) {
+                              repeatFired = false
+                              repeatHandler.postDelayed(repeatRunnable, 350L)
+                          }
+                          return true
+                      }
+                      MotionEvent.ACTION_MOVE -> {
+                          val now = keyAt(e.x, e.y)
+                          if (now !== pressed) {
+                              pressed = now
+                              if (now?.type != T_DEL) repeatHandler.removeCallbacks(repeatRunnable)
+                              invalidate()
+                          }
+                          return true
+                      }
+                      MotionEvent.ACTION_UP -> {
+                          repeatHandler.removeCallbacks(repeatRunnable)
+                          val k = pressed
+                          pressed = null
+                          if (k != null && keyAt(e.x, e.y) === k) {
+                              if (k.type == T_DEL) {
+                                  if (!repeatFired) onDelete?.invoke()
+                              } else trigger(k)
+                          }
+                          invalidate()
+                          return true
+                      }
+                      MotionEvent.ACTION_CANCEL -> {
+                          repeatHandler.removeCallbacks(repeatRunnable)
+                          pressed = null
+                          invalidate()
+                          return true
+                      }
+                  }
+                  return super.onTouchEvent(e)
+              }
+
+              private fun trigger(k: Key) {
+                  when (k.type) {
+                      T_CHAR -> {
+                          var c = k.ch
+                          if (!symbols && shifted && c.isLetter()) c = c.uppercaseChar()
+                          onChar?.invoke(c)
+                          if (!symbols && shifted) { shifted = false; invalidate() }
+                      }
+                      T_SHIFT -> { if (!symbols) { shifted = !shifted; invalidate() } }
+                      T_SYM   -> { symbols = !symbols; shifted = false; invalidate() }
+                      T_ENTER -> onEnter?.invoke()
+                  }
+              }
+
+              private fun keyAt(x: Float, y: Float): Key? {
+                  if (y < 0f || y >= height) return null
+                  val layout = if (symbols) nums else letters
+                  for (row in layout) for (k in row)
+                      if (x >= k.l && x <= k.r && y >= k.t && y <= k.b) return k
+                  return null
+              }
+
+              fun resetState() {
+                  repeatHandler.removeCallbacks(repeatRunnable)
+                  pressed = null
+                  shifted = false
+                  symbols = false
+                  invalidate()
+              }
+          }
+          EOF
+
+      - name: Setup Gradle
+        uses: gradle/gradle-build-action@v3
+
+      - name: Generate wrapper
+        run: gradle wrapper --gradle-version 8.2
+
+      - name: Build release APK
+        run: ./gradlew assembleRelease --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: lean-keyboard-apk
+          path: app/build/outputs/apk/release/*.apk
